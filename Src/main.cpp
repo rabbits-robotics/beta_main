@@ -52,7 +52,7 @@ uint16_t control_count = 0;
 uint16_t imu_count = 0;
 uint16_t omni_count = 0;
 static const int32_t YAW_OFFSET = 24000;   // [0.01 deg] motor zero → robot zero
-static const int32_t PITCH_OFFSET = 5000;  // [0.01 deg] motor zero → robot zero
+static const int32_t PITCH_OFFSET = 0;     // [0.01 deg] DM3507: zero is set via tool SaveZero; set only for residual mounting offset
 
 char printf_buf[100];
 uint8_t uart_led_count = 0;
@@ -78,7 +78,12 @@ rabcl::Uart* uart;
 rabcl::BNO055 bno055;
 rabcl::OmniDrive omni_drive(0.06, 0.28);
 rabcl::PdGravityFf yaw_pd(5000.0f, 600.0f, 0.0f, 2000.0f);
-rabcl::PdGravityFf pitch_pd(4300.0f, 215.0f, -600.0f, 2000.0f);
+// PITCH: DM3507 MIT mode (motor-internal PD + gravity FF). Gains tuned on hardware.
+static const float PITCH_KP = 4.0f;          // MIT stiffness [Nm/rad] (0..500); LSB~0.12, so <0.12 rounds to 0
+static const float PITCH_KD = 0.2f;          // MIT damping [Nm*s/rad] (0..5)
+static const float PITCH_GRAVITY_FF = 0.0f;  // gravity FF [Nm]: tff = PITCH_GRAVITY_FF * sin(pos_act)
+static const float PITCH_POS_MIN = -static_cast<float>(M_PI) / 12.0f;  // -15 deg
+static const float PITCH_POS_MAX = static_cast<float>(M_PI) / 6.0f;    // +30 deg
 
 float imu_rad_init = 0.0f;
 float imu_rad_sum = 0.0f;
@@ -263,13 +268,16 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
           robot_data.yaw_act_.velocity_);
         rabcl::Can::PrepareLKMotorTorqueCmd(static_cast<int16_t>(torque), can_motor_data[4]);
       }
-      // --- PITCH: torque command with PD control
+      // --- PITCH: DM3507 MIT mode (motor-internal PD + gravity feedforward)
       {
-        float torque = pitch_pd.CalcAngular(
-          static_cast<float>(robot_data.pitch_pos_),
-          robot_data.pitch_act_.position_,
-          robot_data.pitch_act_.velocity_);
-        rabcl::Can::PrepareLKMotorTorqueCmd(static_cast<int16_t>(torque), can_motor_data[5]);
+        float pos_target = static_cast<float>(robot_data.pitch_pos_);
+        if (pos_target < PITCH_POS_MIN) { pos_target = PITCH_POS_MIN; }
+        if (pos_target > PITCH_POS_MAX) { pos_target = PITCH_POS_MAX; }
+        float gravity_tff = PITCH_GRAVITY_FF * sinf(robot_data.pitch_act_.position_);
+        rabcl::Can::PrepareDMMotorMITCmd(
+          pos_target, 0.0f, PITCH_KP, PITCH_KD, gravity_tff,
+          rabcl::Can::DM3507_PMAX, rabcl::Can::DM3507_VMAX, rabcl::Can::DM3507_TMAX,
+          can_motor_data[5]);
       }
 
       // --- UART DMA watchdog: restart if stuck
@@ -283,12 +291,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
       }
     }
 
-    // ---DM2325 periodic enable (0.5Hz)
+    // ---DM periodic enable (wheels + pitch)
     dm_enable_count++;
     if (dm_enable_count >= 750)
     {
       dm_enable_count = 0;
-      dm_enable_remain = 4;
+      dm_enable_remain = 5;  // 4 wheels + pitch (DM3507)
     }
 
     // ---CAN TX sequential (1500Hz, 250Hz/motor)
@@ -304,13 +312,20 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
       TxHeader.StdId = can_motor_ids[can_tx_idx];
       uint8_t * tx_data = can_motor_data[can_tx_idx];
 
-      // DM motor (index 0..3): periodic enable
+      // DM motors (wheels idx 0..3, pitch idx 5): periodic enable; yaw idx 4 is LK (skip)
       uint8_t enable_data[8];
-      if (dm_enable_remain > 0 && can_tx_idx < 4)
+      if (dm_enable_remain > 0 && (can_tx_idx < 4 || can_tx_idx == 5))
       {
         rabcl::Can::PrepareDMMotorEnable(enable_data);
         tx_data = enable_data;
-        TxHeader.StdId = (uint32_t)rabcl::CAN_ID::CHASSIS_FRONT_RIGHT_TX + can_tx_idx;
+        if (can_tx_idx < 4)
+        {
+          TxHeader.StdId = (uint32_t)rabcl::CAN_ID::CHASSIS_FRONT_RIGHT_TX + can_tx_idx;
+        }
+        else
+        {
+          TxHeader.StdId = (uint32_t)rabcl::CAN_ID::PITCH_TX;  // 0x42 (DM3507 MIT slave)
+        }
         dm_enable_remain--;
       }
 
